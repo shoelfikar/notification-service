@@ -6,6 +6,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 	GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /notification-service .
 
 FROM scratch
+# The address of a merchant is HTTPS.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /notification-service /notification-service
 USER 65532:65532
 ENTRYPOINT ["/notification-service"]
