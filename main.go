@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/shoelfikar/payment-shared/kit/db"
+	"github.com/shoelfikar/payment-shared/kit/events"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
 
@@ -26,6 +27,10 @@ func main() {
 		log.Fatal(err)
 	}
 	defer flush()
+	m, err := merchantFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
 	pool, err := db.Open(ctx, migrations)
 	if err != nil {
 		log.Fatal(err)
@@ -35,8 +40,17 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := serve(ctx, l); err != nil {
-		log.Fatal(err)
+	n := newNotifier(pool, m)
+	stopped := make(chan error, 3)
+	go func() { stopped <- serve(ctx, l) }()
+	go func() {
+		stopped <- events.Consume(ctx, pool, "notification-service", events.PaymentEvents, n.paymentEvent)
+	}()
+	go func() { stopped <- n.deliver(ctx) }()
+	for range cap(stopped) {
+		if err := <-stopped; err != nil {
+			log.Fatal(err)
+		}
 	}
 }
 
