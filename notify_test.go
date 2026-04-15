@@ -205,8 +205,10 @@ func TestNotifications(t *testing.T) {
 		if len(got) != 1 {
 			t.Fatalf("%d requests", len(got))
 		}
-		if want := `{"type":"payment.paid","timestamp":"2026-12-28T07:30:00Z","data":{"payment_id":"p1","order_reference":"INV-p1","amount_idr":48500}}`; got[0].body != want {
-			t.Errorf("body = %s", got[0].body)
+		// payment-platform compares this file with openapi.yaml of gateway-service.
+		want, err := os.ReadFile("testdata/payment-paid.json")
+		if err != nil || got[0].body != strings.TrimSpace(string(want)) {
+			t.Errorf("body = %s, %v", got[0].body, err)
 		}
 		h := got[0].header
 		at, err := strconv.ParseInt(h.Get("webhook-timestamp"), 10, 64)
