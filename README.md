@@ -1,58 +1,65 @@
 # notification-service
 
-Membaca `payment.events.v1` dan mengirim notifikasi bertanda tangan ke merchant, beserta pengulangannya.
+Tells a merchant that a payment is paid. The service reads the Kafka topic `payment.events.v1`, signs a notification, and repeats it until the merchant accepts it. To run the whole system, start at [payment-platform](https://github.com/shoelfikar/payment-platform).
 
-Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
+The only notification is `payment.paid`. The service does not report refunds. Read them with `GET /v1/payments/{id}`.
 
-Yang sudah ada adalah notifikasi `payment.paid`. Notifikasi refund menyusul bersama refund.
+## Notification format
 
-## Notifikasi yang diterima merchant
-
-Format dan tanda tangannya mengikuti [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md), yang punya pustaka untuk banyak bahasa.
+The format and the signature follow [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md), which has libraries for many languages.
 
 ```http
 POST /notifications
 content-type: application/json
 webhook-id: 0197a3c2-5b1e-7c40-9d2f-6a1b8e4c7d10.paid
 webhook-timestamp: 1798443000
-webhook-signature: v1,<tanda tangan dalam base64>
+webhook-signature: v1,<signature in base64>
 
 {"type":"payment.paid","timestamp":"2026-12-28T07:30:00Z","data":{"payment_id":"0197a3c2-5b1e-7c40-9d2f-6a1b8e4c7d10","order_reference":"INV-3001","amount_idr":48500}}
 ```
 
-`timestamp` di isi adalah waktu pembayaran dinyatakan lunas. `webhook-timestamp` adalah waktu pengiriman, dan berubah tiap kali dikirim ulang.
+- `timestamp` in the body is the time when the payment became paid.
+- `webhook-timestamp` is the time of this delivery. It changes with each repeat.
+- `webhook-id` stays the same with each repeat.
+- `webhook-signature` has the HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>`. The key is the part of the secret after `whsec_`, decoded from base64.
 
-Yang harus dilakukan penerima:
+## What a receiver must do
 
-1. **Periksa tanda tangan** pada byte yang diterima, sebelum JSON dibaca. Nilainya adalah HMAC-SHA256 dari `<webhook-id>.<webhook-timestamp>.<isi>`. Kuncinya adalah hasil decode base64 dari bagian setelah `whsec_`.
-2. **Tolak `webhook-timestamp` yang lebih dari 5 menit**, supaya kiriman lama tidak bisa dipakai ulang. Pustaka resmi sudah melakukannya.
-3. **Simpan `webhook-id`** dalam transaksi yang sama dengan perubahan pesanan. Notifikasi yang sama bisa datang lebih dari sekali dengan ID yang sama.
-4. **Jawab 2xx dalam 15 detik.** Jawaban lain, termasuk pengalihan, dihitung gagal.
+1. Check the signature on the bytes that arrived, before you read the JSON.
+2. Refuse a `webhook-timestamp` that is more than 5 minutes old. The libraries of Standard Webhooks do it for you.
+3. Store the `webhook-id` in the same transaction that marks the order as paid. If the ID is already there, change nothing.
+4. Answer with a 2xx status within 15 seconds. Every other answer counts as a failure, also a redirect.
 
-Kabar lunas bisa datang setelah pembayaran kedaluwarsa. Contoh penerima ada di [cmd/merchant-example](https://github.com/shoelfikar/payment-platform/tree/main/cmd/merchant-example).
+A notification can arrive after the payment expired, because money can arrive late. [cmd/merchant-example](https://github.com/shoelfikar/payment-platform/tree/main/cmd/merchant-example) is a receiver in Go.
 
-## Pengulangan
+## Repeats
 
-Kiriman yang gagal diulang setelah 5 detik, 5 menit, 30 menit, 2, 5, 10, 14, 20, dan 24 jam. Tiap jeda ditambah waktu acak sampai 10%, dan `Retry-After` dalam detik diikuti jika lebih lama, paling lama satu hari. Percobaan kesepuluh, sekitar tiga hari setelah yang pertama, adalah yang terakhir. Setelah itu log mencatat error, dan merchant masih bisa membaca status lewat `GET /v1/payments/{id}`.
+The service makes up to ten deliveries. The waits between them are 5 seconds, 5 minutes, 30 minutes, 2 hours, 5 hours, 10 hours, 14 hours, 20 hours, and 24 hours.
 
-Notifikasi disimpan di tabel `notifications` sebelum dikirim, jadi merchant yang mati tidak menahan antrean Kafka.
+- Each wait is up to 10% longer, by chance.
+- If the answer has a longer `Retry-After` in seconds, the service waits that long, but at most one day.
+- After the tenth failure, the service writes an error to its log and stops.
 
-## Konfigurasi
+The service stores each notification in the table `notifications` before it sends it. A merchant that is down does not hold up the Kafka topic.
 
-| Variabel | Isi |
+## Configuration
+
+| Variable | Content |
 |---|---|
-| `MERCHANT_ID` | Merchant yang diberi tahu, sama dengan nama di API key |
-| `MERCHANT_WEBHOOK_URL` | Alamat penerima. Pakai HTTPS di luar jaringan Docker, karena tanda tangan tidak menyembunyikan isi |
-| `MERCHANT_WEBHOOK_SECRET` | `whsec_` dan 24 sampai 64 byte acak dalam base64 |
-| `KAFKA_BROKERS` | Alamat Kafka, misalnya `kafka:9092` |
+| `MERCHANT_ID` | The merchant that gets the notifications. It is the name that you used for the API key |
+| `MERCHANT_WEBHOOK_URL` | The address of the receiver. Use HTTPS outside the Docker network, because the signature does not hide the content |
+| `MERCHANT_WEBHOOK_SECRET` | `whsec_` and 24 to 64 random bytes in base64 |
+| `KAFKA_BROKERS` | The address of Kafka, such as `kafka:9092` |
+| `DATABASE_URL` | The address of the database `payment_notification`, with the user of the same name |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The receiver of the traces, such as `http://jaeger:4317`. If it is empty, no trace is sent |
 
-Tiga variabel `MERCHANT_*` diisi semua atau dikosongkan semua. Jika kosong, pembayaran tetap berjalan, tetapi pelunasan tidak diberitahukan dan tidak dikirim setelah alamatnya diisi.
+Set all three `MERCHANT_*` variables, or none of them. Without them, payments still work, but nobody gets a notification. The service does not send those notifications later.
 
-`DATABASE_URL` harus menunjuk ke database `payment_notification` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
+The service applies new files in `migrations/` when it starts. `make databases` in payment-platform creates the database and the user.
 
-`OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.
+## Develop
 
-Uji pengiriman memakai Postgres di container, dan dilewati jika Docker tidak ada.
+Some tests start Postgres in a container. Without Docker, those tests are skipped.
 
 ```bash
 make test
